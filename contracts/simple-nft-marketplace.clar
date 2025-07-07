@@ -191,3 +191,161 @@
     (ok true)
   )
 )
+
+
+
+(define-constant err-invalid-royalty (err u201))
+(define-constant err-insufficient-payment (err u203))
+(define-constant err-transfer-failed (err u204))
+
+(define-data-var max-royalty-rate uint u1000)
+
+(define-map token-royalties
+  uint
+  {
+    creator: principal,
+    royalty-rate: uint
+  }
+)
+
+(define-map creator-earnings
+  principal
+  uint
+)
+
+(define-read-only (get-token-royalty (token-id uint))
+  (map-get? token-royalties token-id)
+)
+
+(define-read-only (get-creator-earnings (creator principal))
+  (default-to u0 (map-get? creator-earnings creator))
+)
+
+(define-read-only (calculate-royalty (sale-price uint) (royalty-rate uint))
+  (/ (* sale-price royalty-rate) u10000)
+)
+
+(define-read-only (get-max-royalty-rate)
+  (var-get max-royalty-rate)
+)
+
+(define-public (register-token-royalty (token-id uint) (creator principal) (royalty-rate uint))
+  (begin
+    (asserts! (<= royalty-rate (var-get max-royalty-rate)) err-invalid-royalty)
+    (asserts! (is-none (map-get? token-royalties token-id)) err-token-not-found)
+    (map-set token-royalties token-id {
+      creator: creator,
+      royalty-rate: royalty-rate
+    })
+    (ok true)
+  )
+)
+
+(define-public (process-royalty-payment (token-id uint) (sale-price uint) (buyer principal))
+  (match (map-get? token-royalties token-id)
+    royalty-info
+    (let
+      (
+        (creator (get creator royalty-info))
+        (royalty-rate (get royalty-rate royalty-info))
+        (royalty-amount (calculate-royalty sale-price royalty-rate))
+      )
+      (if (> royalty-amount u0)
+        (begin
+          (try! (stx-transfer? royalty-amount buyer creator))
+          (map-set creator-earnings creator 
+            (+ (get-creator-earnings creator) royalty-amount))
+          (ok royalty-amount)
+        )
+        (ok u0)
+      )
+    )
+    (ok u0)
+  )
+)
+
+(define-public (batch-register-royalties (registrations (list 20 {token-id: uint, creator: principal, royalty-rate: uint})))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (ok (map register-royalty-internal registrations))
+  )
+)
+
+(define-private (register-royalty-internal (registration {token-id: uint, creator: principal, royalty-rate: uint}))
+  (let
+    (
+      (token-id (get token-id registration))
+      (creator (get creator registration))
+      (royalty-rate (get royalty-rate registration))
+    )
+    (if (and 
+          (<= royalty-rate (var-get max-royalty-rate))
+          (is-none (map-get? token-royalties token-id)))
+      (begin
+        (map-set token-royalties token-id {
+          creator: creator,
+          royalty-rate: royalty-rate
+        })
+        true
+      )
+      false
+    )
+  )
+)
+
+(define-public (update-max-royalty-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u2000) err-invalid-royalty)
+    (var-set max-royalty-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-creator-earnings)
+  (let
+    (
+      (earnings (get-creator-earnings tx-sender))
+    )
+    (asserts! (> earnings u0) err-insufficient-payment)
+    (map-delete creator-earnings tx-sender)
+    (try! (as-contract (stx-transfer? earnings tx-sender tx-sender)))
+    (ok earnings)
+  )
+)
+
+(define-read-only (get-sale-breakdown (token-id uint) (sale-price uint))
+  (match (map-get? token-royalties token-id)
+    royalty-info
+    (let
+      (
+        (royalty-amount (calculate-royalty sale-price (get royalty-rate royalty-info)))
+        (seller-amount (- sale-price royalty-amount))
+      )
+      (ok {
+        total-price: sale-price,
+        royalty-amount: royalty-amount,
+        seller-amount: seller-amount,
+        creator: (get creator royalty-info)
+      })
+    )
+    (ok {
+      total-price: sale-price,
+      royalty-amount: u0,
+      seller-amount: sale-price,
+      creator: tx-sender
+    })
+  )
+)
+
+(define-public (emergency-clear-royalty (token-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete token-royalties token-id)
+    (ok true)
+  )
+)
+
+(define-read-only (is-royalty-enabled (token-id uint))
+  (is-some (map-get? token-royalties token-id))
+)
