@@ -195,8 +195,13 @@
 
 
 (define-constant err-invalid-royalty (err u201))
+(define-constant err-offer-not-found (err u202))
 (define-constant err-insufficient-payment (err u203))
 (define-constant err-transfer-failed (err u204))
+(define-constant err-offer-expired (err u205))
+(define-constant err-invalid-offer-amount (err u206))
+(define-constant err-offer-already-exists (err u207))
+(define-constant err-cannot-offer-on-own-token (err u208))
 
 (define-data-var max-royalty-rate uint u1000)
 
@@ -211,6 +216,14 @@
 (define-map creator-earnings
   principal
   uint
+)
+
+(define-map token-offers
+  {token-id: uint, offerer: principal}
+  {
+    amount: uint,
+    expiry: uint
+  }
 )
 
 (define-read-only (get-token-royalty (token-id uint))
@@ -348,4 +361,85 @@
 
 (define-read-only (is-royalty-enabled (token-id uint))
   (is-some (map-get? token-royalties token-id))
+)
+
+(define-read-only (get-offer (token-id uint) (offerer principal))
+  (map-get? token-offers {token-id: token-id, offerer: offerer})
+)
+
+(define-read-only (is-offer-expired (token-id uint) (offerer principal))
+  (match (get-offer token-id offerer)
+    offer-data (> stacks-block-height (get expiry offer-data))
+    true
+  )
+)
+
+(define-public (make-offer (token-id uint) (amount uint) (expiry-blocks uint))
+  (let
+    (
+      (token-owner (unwrap! (nft-get-owner? simple-nft token-id) err-token-not-found))
+      (offer-key {token-id: token-id, offerer: tx-sender})
+      (expiry-height (+ stacks-block-height expiry-blocks))
+    )
+    (asserts! (not (is-eq tx-sender token-owner)) err-cannot-offer-on-own-token)
+    (asserts! (> amount u0) err-invalid-offer-amount)
+    (asserts! (> expiry-blocks u0) err-invalid-offer-amount)
+    (asserts! (is-none (get-offer token-id tx-sender)) err-offer-already-exists)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set token-offers offer-key {
+      amount: amount,
+      expiry: expiry-height
+    })
+    (ok true)
+  )
+)
+
+(define-public (cancel-offer (token-id uint))
+  (let
+    (
+      (offer-key {token-id: token-id, offerer: tx-sender})
+      (offer-data (unwrap! (get-offer token-id tx-sender) err-offer-not-found))
+      (offer-amount (get amount offer-data))
+    )
+    (map-delete token-offers offer-key)
+    (try! (as-contract (stx-transfer? offer-amount tx-sender tx-sender)))
+    (ok true)
+  )
+)
+
+(define-public (accept-offer (token-id uint) (offerer principal))
+  (let
+    (
+      (token-owner (unwrap! (nft-get-owner? simple-nft token-id) err-token-not-found))
+      (offer-key {token-id: token-id, offerer: offerer})
+      (offer-data (unwrap! (get-offer token-id offerer) err-offer-not-found))
+      (offer-amount (get amount offer-data))
+      (expiry (get expiry offer-data))
+      (fee (/ (* offer-amount (var-get marketplace-fee)) u10000))
+      (seller-amount (- offer-amount fee))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (<= stacks-block-height expiry) err-offer-expired)
+    (map-delete token-offers offer-key)
+    (map-delete token-listings token-id)
+    (try! (as-contract (stx-transfer? seller-amount tx-sender tx-sender)))
+    (try! (nft-transfer? simple-nft token-id tx-sender offerer))
+    (map-set token-owners token-id offerer)
+    (ok true)
+  )
+)
+
+(define-public (cleanup-expired-offer (token-id uint) (offerer principal))
+  (let
+    (
+      (offer-key {token-id: token-id, offerer: offerer})
+      (offer-data (unwrap! (get-offer token-id offerer) err-offer-not-found))
+      (offer-amount (get amount offer-data))
+      (expiry (get expiry offer-data))
+    )
+    (asserts! (> stacks-block-height expiry) err-offer-not-found)
+    (map-delete token-offers offer-key)
+    (try! (as-contract (stx-transfer? offer-amount tx-sender offerer)))
+    (ok true)
+  )
 )
