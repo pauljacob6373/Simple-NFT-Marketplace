@@ -202,6 +202,13 @@
 (define-constant err-invalid-offer-amount (err u206))
 (define-constant err-offer-already-exists (err u207))
 (define-constant err-cannot-offer-on-own-token (err u208))
+(define-constant err-auction-not-found (err u209))
+(define-constant err-auction-ended (err u210))
+(define-constant err-auction-not-ended (err u211))
+(define-constant err-bid-too-low (err u212))
+(define-constant err-cannot-bid-on-own-auction (err u213))
+(define-constant err-auction-already-exists (err u214))
+(define-constant err-invalid-duration (err u215))
 
 (define-data-var max-royalty-rate uint u1000)
 
@@ -224,6 +231,22 @@
     amount: uint,
     expiry: uint
   }
+)
+
+(define-map token-auctions
+  uint
+  {
+    seller: principal,
+    reserve-price: uint,
+    end-height: uint,
+    highest-bid: uint,
+    highest-bidder: (optional principal)
+  }
+)
+
+(define-map auction-bids
+  {token-id: uint, bidder: principal}
+  uint
 )
 
 (define-read-only (get-token-royalty (token-id uint))
@@ -440,6 +463,141 @@
     (asserts! (> stacks-block-height expiry) err-offer-not-found)
     (map-delete token-offers offer-key)
     (try! (as-contract (stx-transfer? offer-amount tx-sender offerer)))
+    (ok true)
+  )
+)
+
+(define-read-only (get-auction (token-id uint))
+  (map-get? token-auctions token-id)
+)
+
+(define-read-only (get-bid (token-id uint) (bidder principal))
+  (map-get? auction-bids {token-id: token-id, bidder: bidder})
+)
+
+(define-read-only (is-auction-ended (token-id uint))
+  (match (get-auction token-id)
+    auction-data (> stacks-block-height (get end-height auction-data))
+    true
+  )
+)
+
+(define-public (create-auction (token-id uint) (reserve-price uint) (duration-blocks uint))
+  (let
+    (
+      (token-owner (unwrap! (nft-get-owner? simple-nft token-id) err-token-not-found))
+      (end-height (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (> reserve-price u0) err-invalid-price)
+    (asserts! (> duration-blocks u0) err-invalid-duration)
+    (asserts! (is-none (get-auction token-id)) err-auction-already-exists)
+    (map-delete token-listings token-id)
+    (map-set token-auctions token-id {
+      seller: tx-sender,
+      reserve-price: reserve-price,
+      end-height: end-height,
+      highest-bid: u0,
+      highest-bidder: none
+    })
+    (ok true)
+  )
+)
+
+(define-public (place-bid (token-id uint) (bid-amount uint))
+  (let
+    (
+      (auction-data (unwrap! (get-auction token-id) err-auction-not-found))
+      (current-highest-bid (get highest-bid auction-data))
+      (current-highest-bidder (get highest-bidder auction-data))
+      (auction-seller (get seller auction-data))
+      (end-height (get end-height auction-data))
+      (existing-bid (default-to u0 (get-bid token-id tx-sender)))
+      (total-bid (+ existing-bid bid-amount))
+    )
+    (asserts! (not (is-eq tx-sender auction-seller)) err-cannot-bid-on-own-auction)
+    (asserts! (<= stacks-block-height end-height) err-auction-ended)
+    (asserts! (> total-bid current-highest-bid) err-bid-too-low)
+    (asserts! (>= total-bid (get reserve-price auction-data)) err-bid-too-low)
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    (map-set auction-bids {token-id: token-id, bidder: tx-sender} total-bid)
+    (map-set token-auctions token-id {
+      seller: auction-seller,
+      reserve-price: (get reserve-price auction-data),
+      end-height: end-height,
+      highest-bid: total-bid,
+      highest-bidder: (some tx-sender)
+    })
+    (ok true)
+  )
+)
+
+(define-public (finalize-auction (token-id uint))
+  (let
+    (
+      (auction-data (unwrap! (get-auction token-id) err-auction-not-found))
+      (auction-seller (get seller auction-data))
+      (highest-bid (get highest-bid auction-data))
+      (highest-bidder (get highest-bidder auction-data))
+      (end-height (get end-height auction-data))
+      (fee (/ (* highest-bid (var-get marketplace-fee)) u10000))
+      (seller-amount (- highest-bid fee))
+    )
+    (asserts! (> stacks-block-height end-height) err-auction-not-ended)
+    (asserts! (> highest-bid u0) err-insufficient-payment)
+    (match highest-bidder
+      winner
+      (begin
+        (try! (as-contract (stx-transfer? seller-amount tx-sender auction-seller)))
+        (try! (nft-transfer? simple-nft token-id auction-seller winner))
+        (map-set token-owners token-id winner)
+        (map-delete token-auctions token-id)
+        (map-delete auction-bids {token-id: token-id, bidder: winner})
+        (ok true)
+      )
+      err-auction-not-found
+    )
+  )
+)
+
+(define-public (cancel-auction (token-id uint))
+  (let
+    (
+      (auction-data (unwrap! (get-auction token-id) err-auction-not-found))
+      (auction-seller (get seller auction-data))
+      (highest-bid (get highest-bid auction-data))
+    )
+    (asserts! (is-eq tx-sender auction-seller) err-not-token-owner)
+    (asserts! (is-eq highest-bid u0) err-bid-too-low)
+    (map-delete token-auctions token-id)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-bid (token-id uint))
+  (let
+    (
+      (auction-data (unwrap! (get-auction token-id) err-auction-not-found))
+      (bid-amount (unwrap! (get-bid token-id tx-sender) err-offer-not-found))
+      (highest-bidder (get highest-bidder auction-data))
+      (end-height (get end-height auction-data))
+    )
+    (asserts! (> stacks-block-height end-height) err-auction-not-ended)
+    (match highest-bidder
+      winner
+      (asserts! (not (is-eq tx-sender winner)) err-bid-too-low)
+      true
+    )
+    (map-delete auction-bids {token-id: token-id, bidder: tx-sender})
+    (try! (as-contract (stx-transfer? bid-amount tx-sender tx-sender)))
+    (ok true)
+  )
+)
+
+(define-public (emergency-cancel-auction (token-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete token-auctions token-id)
     (ok true)
   )
 )
