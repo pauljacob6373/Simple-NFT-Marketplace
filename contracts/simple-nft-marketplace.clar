@@ -209,8 +209,14 @@
 (define-constant err-cannot-bid-on-own-auction (err u213))
 (define-constant err-auction-already-exists (err u214))
 (define-constant err-invalid-duration (err u215))
+(define-constant err-bundle-not-found (err u216))
+(define-constant err-bundle-already-exists (err u217))
+(define-constant err-invalid-bundle (err u218))
+(define-constant err-token-in-bundle (err u219))
+(define-constant err-bundle-limit-exceeded (err u220))
 
 (define-data-var max-royalty-rate uint u1000)
+(define-data-var bundle-id-nonce uint u1)
 
 (define-map token-royalties
   uint
@@ -247,6 +253,16 @@
 (define-map auction-bids
   {token-id: uint, bidder: principal}
   uint
+)
+
+(define-map token-bundles
+  uint
+  {
+    seller: principal,
+    price: uint,
+    token-ids: (list 10 uint),
+    active: bool
+  }
 )
 
 (define-read-only (get-token-royalty (token-id uint))
@@ -598,6 +614,119 @@
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (map-delete token-auctions token-id)
+    (ok true)
+  )
+)
+
+(define-read-only (get-bundle (bundle-id uint))
+  (map-get? token-bundles bundle-id)
+)
+
+(define-read-only (get-last-bundle-id)
+  (ok (- (var-get bundle-id-nonce) u1))
+)
+
+(define-private (verify-token-ownership (token-id uint) (owner principal))
+  (is-eq (some owner) (nft-get-owner? simple-nft token-id))
+)
+
+(define-private (transfer-nft-to-buyer (token-id uint) (seller principal) (buyer principal))
+  (begin
+    (unwrap-panic (nft-transfer? simple-nft token-id seller buyer))
+    (map-set token-owners token-id buyer)
+    (map-delete token-listings token-id)
+    true
+  )
+)
+
+(define-public (create-bundle (token-ids (list 10 uint)) (bundle-price uint))
+  (let
+    (
+      (bundle-id (var-get bundle-id-nonce))
+      (tokens-count (len token-ids))
+    )
+    (asserts! (> tokens-count u1) err-invalid-bundle)
+    (asserts! (> bundle-price u0) err-invalid-price)
+    (asserts! (<= tokens-count u10) err-bundle-limit-exceeded)
+    (asserts! (is-eq (len (filter check-ownership-wrapper token-ids)) tokens-count) err-not-token-owner)
+    (map-set token-bundles bundle-id {
+      seller: tx-sender,
+      price: bundle-price,
+      token-ids: token-ids,
+      active: true
+    })
+    (var-set bundle-id-nonce (+ bundle-id u1))
+    (ok bundle-id)
+  )
+)
+
+(define-private (check-ownership-wrapper (token-id uint))
+  (verify-token-ownership token-id tx-sender)
+)
+
+(define-public (buy-bundle (bundle-id uint))
+  (let
+    (
+      (bundle-data (unwrap! (get-bundle bundle-id) err-bundle-not-found))
+      (seller (get seller bundle-data))
+      (price (get price bundle-data))
+      (token-ids (get token-ids bundle-data))
+      (is-active (get active bundle-data))
+      (fee (/ (* price (var-get marketplace-fee)) u10000))
+      (seller-amount (- price fee))
+    )
+    (asserts! is-active err-bundle-not-found)
+    (asserts! (not (is-eq tx-sender seller)) err-cannot-buy-own-token)
+    (var-set temp-seller seller)
+    (var-set temp-buyer tx-sender)
+    (try! (stx-transfer? price tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? seller-amount tx-sender seller)))
+    (ok (map transfer-bundle-nft-wrapper token-ids))
+  )
+)
+
+(define-data-var temp-seller principal tx-sender)
+(define-data-var temp-buyer principal tx-sender)
+
+(define-private (transfer-bundle-nft-wrapper (token-id uint))
+  (transfer-nft-to-buyer token-id (var-get temp-seller) (var-get temp-buyer))
+)
+
+(define-public (cancel-bundle (bundle-id uint))
+  (let
+    (
+      (bundle-data (unwrap! (get-bundle bundle-id) err-bundle-not-found))
+      (seller (get seller bundle-data))
+      (is-active (get active bundle-data))
+    )
+    (asserts! is-active err-bundle-not-found)
+    (asserts! (is-eq tx-sender seller) err-not-token-owner)
+    (map-set token-bundles bundle-id {
+      seller: seller,
+      price: (get price bundle-data),
+      token-ids: (get token-ids bundle-data),
+      active: false
+    })
+    (ok true)
+  )
+)
+
+(define-public (update-bundle-price (bundle-id uint) (new-price uint))
+  (let
+    (
+      (bundle-data (unwrap! (get-bundle bundle-id) err-bundle-not-found))
+      (seller (get seller bundle-data))
+      (is-active (get active bundle-data))
+    )
+    (asserts! is-active err-bundle-not-found)
+    (asserts! (is-eq tx-sender seller) err-not-token-owner)
+    (asserts! (> new-price u0) err-invalid-price)
+    (map-set token-bundles bundle-id {
+      seller: seller,
+      price: new-price,
+      token-ids: (get token-ids bundle-data),
+      active: true
+    })
     (ok true)
   )
 )
