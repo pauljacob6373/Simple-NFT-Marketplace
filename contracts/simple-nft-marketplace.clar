@@ -27,6 +27,11 @@
   principal
 )
 
+(define-map token-uris
+  uint
+  (string-utf8 256)
+)
+
 (define-read-only (get-owner (token-id uint))
   (ok (nft-get-owner? simple-nft token-id))
 )
@@ -36,7 +41,29 @@
 )
 
 (define-read-only (get-token-uri (token-id uint))
-  (ok none)
+  (ok (map-get? token-uris token-id))
+)
+
+(define-public (set-token-uri (token-id uint) (uri (string-utf8 256)))
+  (let
+    (
+      (token-owner (unwrap! (nft-get-owner? simple-nft token-id) err-token-not-found))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (map-set token-uris token-id uri)
+    (ok true)
+  )
+)
+
+(define-public (clear-token-uri (token-id uint))
+  (let
+    (
+      (token-owner (unwrap! (nft-get-owner? simple-nft token-id) err-token-not-found))
+    )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (map-delete token-uris token-id)
+    (ok true)
+  )
 )
 
 (define-read-only (get-listing (token-id uint))
